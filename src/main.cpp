@@ -1,8 +1,10 @@
 /*
  * ESP32-S3-Touch-LCD-1.28 最小验证程序
  * 验证屏幕、触摸和LVGL基本功能
+ * PlatformIO版本
  */
 
+#include <Arduino.h>
 #include <lvgl.h>
 #include <TFT_eSPI.h>
 #include "lv_conf.h"
