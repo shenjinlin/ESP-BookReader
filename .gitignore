@@ -1,0 +1,36 @@
+# Arduino build files
+*.o
+*.a
+*.bin
+*.elf
+*.hex
+*.map
+*.d
+
+# Build directory
+build/
+.pioenvs/
+.piolibdeps/
+
+# Temporary files
+*.swp
+*.swo
+*~
+.DS_Store
+
+# IDE files
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# ESP-IDF specific
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# SPIFFS image (optional, can be large)
+spiffs_image/*.bin
+
+# Compiled fonts (if generated)
+fonts/*.o
