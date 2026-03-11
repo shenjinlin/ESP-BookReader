@@ -27,9 +27,9 @@
 #define LV_MEM_SIZE (48U * 1024U)
 #define LV_MEM_AUTO_DEFRAG 1
 #define LV_MEM_ADR 0
-#define LV_MEM_POOL_INCLUDE ""
-#define LV_MEM_POOL_ALLOC ""
-#define LV_MEM_POOL_FREE ""
+// #define LV_MEM_POOL_INCLUDE ""
+// #define LV_MEM_POOL_ALLOC ""
+// #define LV_MEM_POOL_FREE ""
 
 #define LV_MEMCPY_MEMSET_STD 0
 

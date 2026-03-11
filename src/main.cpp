@@ -1,14 +1,18 @@
-/*
- * ESP32-S3-Touch-LCD-1.28 最小验证程序
- * 验证屏幕、触摸和LVGL基本功能
- * PlatformIO版本
+﻿/*
+ * ESP32-S3-Touch-LCD-1.28 电子书阅读器
+ * 圆形屏幕适配版本
  */
 
 #include <Arduino.h>
 #include <lvgl.h>
 #include <TFT_eSPI.h>
+#include <SPI.h>
+#include <FS.h>
+#include <SPIFFS.h>
 #include "lv_conf.h"
 #include "CST816S.h"
+
+extern lv_font_t chinese_7500_char;
 
 #define EXAMPLE_LVGL_TICK_PERIOD_MS 2
 
@@ -18,16 +22,31 @@ static const uint16_t screenHeight = 240;
 static lv_disp_draw_buf_t draw_buf;
 static lv_color_t buf[screenWidth * screenHeight / 10];
 
-TFT_eSPI tft = TFT_eSPI(screenWidth, screenHeight);
+TFT_eSPI tft = TFT_eSPI();
 CST816S touch(6, 7, 13, 5);
 
-#if LV_USE_LOG != 0
-void my_print(const char *buf)
-{
-    Serial.printf(buf);
-    Serial.flush();
-}
-#endif
+enum AppState {
+    STATE_FILE_SELECT,
+    STATE_READING,
+    STATE_WELCOME
+};
+
+AppState currentState = STATE_WELCOME;
+String currentBook = "";
+int currentPage = 0;
+int pageCount = 0;
+bool spiffsAvailable = false;
+fs::File currentFile;
+const int PAGE_SIZE = 300;
+
+lv_obj_t *welcome_screen;
+lv_obj_t *main_screen;
+lv_obj_t *file_list;
+lv_obj_t *reader_screen;
+lv_obj_t *reader_text;
+lv_obj_t *page_label;
+
+void fileSelectEvent(lv_event_t *e);
 
 void my_disp_flush(lv_disp_drv_t *disp_drv, const lv_area_t *area, lv_color_t *color_p)
 {
@@ -54,46 +73,354 @@ void my_touchpad_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
         data->state = LV_INDEV_STATE_PR;
         data->point.x = touch.data.x;
         data->point.y = touch.data.y;
+        Serial.printf("Touch: x=%d, y=%d\n", touch.data.x, touch.data.y);
     }
 }
 
-lv_obj_t *label_status;
-lv_obj_t *btn_test;
-int click_count = 0;
-
-static void btn_event_cb(lv_event_t *e)
+bool initSPIFFS()
 {
-    lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_CLICKED)
+    if (!SPIFFS.begin(true))
     {
-        click_count++;
-        String text = "Clicks: " + String(click_count);
-        lv_label_set_text(label_status, text.c_str());
-        Serial.println("Button clicked! Count: " + String(click_count));
+        Serial.println("SPIFFS initialization failed!");
+        return false;
     }
+    Serial.println("SPIFFS initialized successfully");
+    return true;
+}
+
+void listFiles(lv_obj_t *list)
+{
+    lv_obj_clean(list);
+    
+    if (!spiffsAvailable)
+    {
+        lv_obj_t *btn = lv_list_add_btn(list, NULL, "未找到文件系统");
+        lv_obj_set_style_text_font(btn, &chinese_7500_char, 0);
+        return;
+    }
+    
+    fs::File root = SPIFFS.open("/");
+    fs::File file = root.openNextFile();
+    
+    bool hasFiles = false;
+    while (file)
+    {
+        if (!file.isDirectory())
+        {
+            String fileName = file.name();
+            if (fileName.endsWith(".txt"))
+            {
+                lv_obj_t *btn = lv_list_add_btn(list, NULL, fileName.c_str());
+                lv_obj_set_style_text_font(btn, &chinese_7500_char, 0);
+                char *fnCopy = (char *)malloc(fileName.length() + 1);
+                strcpy(fnCopy, fileName.c_str());
+                lv_obj_set_user_data(btn, fnCopy);
+                lv_obj_add_event_cb(btn, fileSelectEvent, LV_EVENT_CLICKED, NULL);
+                hasFiles = true;
+            }
+        }
+        file = root.openNextFile();
+    }
+    
+    if (!hasFiles)
+    {
+        lv_obj_t *btn = lv_list_add_btn(list, NULL, "未找到电子书");
+        lv_obj_set_style_text_font(btn, &chinese_7500_char, 0);
+    }
+}
+
+void updatePageLabel()
+{
+    String pageText = "第 " + String(currentPage + 1) + " 页 / 共 " + String(pageCount) + " 页";
+    lv_label_set_text(page_label, pageText.c_str());
+    lv_obj_set_style_text_font(page_label, &chinese_7500_char, 0);
+}
+
+void loadPageContent()
+{
+    if (!currentFile || !currentFile.available())
+    {
+        lv_label_set_text(reader_text, "文件结束");
+        lv_obj_set_style_text_font(reader_text, &chinese_7500_char, 0);
+        return;
+    }
+    
+    String content = "";
+    int bytesRead = 0;
+    while (bytesRead < PAGE_SIZE && currentFile.available())
+    {
+        char c = currentFile.read();
+        content += c;
+        bytesRead++;
+    }
+    
+    lv_label_set_text(reader_text, content.c_str());
+    lv_obj_set_style_text_font(reader_text, &chinese_7500_char, 0);
+}
+
+void loadBookContent(const char *filename)
+{
+    Serial.printf("Attempting to open: %s\n", filename);
+    
+    if (currentFile)
+    {
+        currentFile.close();
+    }
+    
+    Serial.println("Listing all files in SPIFFS:");
+    fs::File root = SPIFFS.open("/");
+    fs::File file = root.openNextFile();
+    while (file)
+    {
+        if (!file.isDirectory())
+        {
+            Serial.printf("  - %s\n", file.name());
+        }
+        file = root.openNextFile();
+    }
+    
+    String fullPath = filename;
+    if (!fullPath.startsWith("/"))
+    {
+        fullPath = "/" + fullPath;
+    }
+    Serial.printf("Trying with full path: %s\n", fullPath.c_str());
+    
+    currentFile = SPIFFS.open(fullPath, "r");
+    if (!currentFile)
+    {
+        Serial.println("Failed to open file with full path, trying without...");
+        currentFile = SPIFFS.open(filename, "r");
+    }
+    
+    if (!currentFile)
+    {
+        Serial.println("Failed to open file");
+        lv_label_set_text(reader_text, "无法打开文件");
+        lv_obj_set_style_text_font(reader_text, &chinese_7500_char, 0);
+        return;
+    }
+    
+    Serial.println("File opened successfully!");
+    size_t fileSize = currentFile.size();
+    Serial.printf("File size: %d bytes\n", fileSize);
+    pageCount = (fileSize + PAGE_SIZE - 1) / PAGE_SIZE;
+    currentPage = 0;
+    
+    loadPageContent();
+    updatePageLabel();
+}
+
+void fileSelectEvent(lv_event_t *e)
+{
+    Serial.println("fileSelectEvent called!");
+    lv_obj_t *target = lv_event_get_target(e);
+    Serial.printf("Target object: %p\n", target);
+    
+    const char *fileName = (const char *)lv_obj_get_user_data(target);
+    Serial.printf("Selected file (user data): %s\n", fileName ? fileName : "NULL");
+    
+    if (fileName && spiffsAvailable)
+    {
+        String fnStr = fileName;
+        Serial.printf("File name string: %s\n", fnStr.c_str());
+        
+        if (fnStr.endsWith(".txt"))
+        {
+            currentBook = fileName;
+            Serial.printf("Loading book: %s\n", fileName);
+            loadBookContent(fileName);
+            currentState = STATE_READING;
+            lv_scr_load(reader_screen);
+        }
+        else
+        {
+            Serial.println("Not a valid e-book file");
+        }
+    }
+    else
+    {
+        Serial.println("No file name or SPIFFS not available");
+    }
+}
+
+void backEvent(lv_event_t *e)
+{
+    if (currentFile)
+    {
+        currentFile.close();
+    }
+    
+    if (spiffsAvailable)
+    {
+        currentState = STATE_FILE_SELECT;
+        listFiles(file_list);
+        lv_scr_load(main_screen);
+    }
+    else
+    {
+        currentState = STATE_WELCOME;
+        lv_scr_load(welcome_screen);
+    }
+}
+
+void prevPageEvent(lv_event_t *e)
+{
+    if (currentPage > 0)
+    {
+        currentPage--;
+        currentFile.seek(currentPage * PAGE_SIZE);
+        loadPageContent();
+        updatePageLabel();
+    }
+}
+
+void nextPageEvent(lv_event_t *e)
+{
+    if (currentPage < pageCount - 1)
+    {
+        currentPage++;
+        loadPageContent();
+        updatePageLabel();
+    }
+}
+
+void startReadingEvent(lv_event_t *e)
+{
+    Serial.println("startReadingEvent called!");
+    if (spiffsAvailable)
+    {
+        Serial.println("Switching to file select screen");
+        currentState = STATE_FILE_SELECT;
+        listFiles(file_list);
+        lv_scr_load(main_screen);
+    }
+    else
+    {
+        Serial.println("SPIFFS not available");
+    }
+}
+
+void createWelcomeScreen()
+{
+    welcome_screen = lv_obj_create(NULL);
+    
+    lv_obj_t *title = lv_label_create(welcome_screen);
+    lv_label_set_text(title, "电子书阅读器");
+    lv_obj_set_style_text_font(title, &chinese_7500_char, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 30);
+    
+    lv_obj_t *subtitle = lv_label_create(welcome_screen);
+    if (spiffsAvailable)
+    {
+        lv_label_set_text(subtitle, "点击开始阅读");
+    }
+    else
+    {
+        lv_label_set_text(subtitle, "请上传文件");
+    }
+    lv_obj_set_style_text_font(subtitle, &chinese_7500_char, 0);
+    lv_obj_align(subtitle, LV_ALIGN_CENTER, 0, -10);
+    
+    lv_obj_t *btn_start = lv_btn_create(welcome_screen);
+    lv_obj_set_size(btn_start, 110, 45);
+    lv_obj_align(btn_start, LV_ALIGN_BOTTOM_MID, 0, -35);
+    lv_obj_add_event_cb(btn_start, startReadingEvent, LV_EVENT_CLICKED, NULL);
+    
+    lv_obj_t *label_btn = lv_label_create(btn_start);
+    if (spiffsAvailable)
+    {
+        lv_label_set_text(label_btn, "开始");
+    }
+    else
+    {
+        lv_label_set_text(label_btn, "查看");
+    }
+    lv_obj_set_style_text_font(label_btn, &chinese_7500_char, 0);
+    lv_obj_center(label_btn);
+}
+
+void createMainScreen()
+{
+    main_screen = lv_obj_create(NULL);
+    
+    lv_obj_t *title = lv_label_create(main_screen);
+    lv_label_set_text(title, "电子书");
+    lv_obj_set_style_text_font(title, &chinese_7500_char, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 15);
+    
+    file_list = lv_list_create(main_screen);
+    lv_obj_set_size(file_list, 180, 150);
+    lv_obj_align(file_list, LV_ALIGN_CENTER, 0, 5);
+}
+
+void createReaderScreen()
+{
+    reader_screen = lv_obj_create(NULL);
+    
+    lv_obj_t *back_btn = lv_btn_create(reader_screen);
+    lv_obj_set_size(back_btn, 55, 30);
+    lv_obj_align(back_btn, LV_ALIGN_TOP_LEFT, 12, 12);
+    lv_obj_add_event_cb(back_btn, backEvent, LV_EVENT_CLICKED, NULL);
+    
+    lv_obj_t *back_label = lv_label_create(back_btn);
+    lv_label_set_text(back_label, "返回");
+    lv_obj_set_style_text_font(back_label, &chinese_7500_char, 0);
+    lv_obj_center(back_label);
+    
+    reader_text = lv_label_create(reader_screen);
+    lv_label_set_long_mode(reader_text, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(reader_text, 190);
+    lv_obj_align(reader_text, LV_ALIGN_TOP_MID, 0, 55);
+    lv_obj_set_style_text_line_space(reader_text, 4, 0);
+    lv_obj_clear_flag(reader_text, LV_OBJ_FLAG_SCROLLABLE);
+    
+    lv_obj_t *prev_btn = lv_btn_create(reader_screen);
+    lv_obj_set_size(prev_btn, 55, 38);
+    lv_obj_align(prev_btn, LV_ALIGN_BOTTOM_LEFT, 12, -12);
+    lv_obj_add_event_cb(prev_btn, prevPageEvent, LV_EVENT_CLICKED, NULL);
+    
+    lv_obj_t *prev_label = lv_label_create(prev_btn);
+    lv_label_set_text(prev_label, "上一页");
+    lv_obj_set_style_text_font(prev_label, &chinese_7500_char, 0);
+    lv_obj_center(prev_label);
+    
+    page_label = lv_label_create(reader_screen);
+    lv_label_set_text(page_label, "第 1 页 / 共 1 页");
+    lv_obj_set_style_text_font(page_label, &chinese_7500_char, 0);
+    lv_obj_align(page_label, LV_ALIGN_BOTTOM_MID, 0, -18);
+    
+    lv_obj_t *next_btn = lv_btn_create(reader_screen);
+    lv_obj_set_size(next_btn, 55, 38);
+    lv_obj_align(next_btn, LV_ALIGN_BOTTOM_RIGHT, -12, -12);
+    lv_obj_add_event_cb(next_btn, nextPageEvent, LV_EVENT_CLICKED, NULL);
+    
+    lv_obj_t *next_label = lv_label_create(next_btn);
+    lv_label_set_text(next_label, "下一页");
+    lv_obj_set_style_text_font(next_label, &chinese_7500_char, 0);
+    lv_obj_center(next_label);
 }
 
 void setup()
 {
     Serial.begin(115200);
     delay(1000);
-    Serial.println("\n--- BookReader Minimal Test ---");
-
-    lv_init();
-
-#if LV_USE_LOG != 0
-    lv_log_register_print_cb(my_print);
-#endif
-
-    tft.begin();
-    tft.setRotation(0);
+    Serial.println("\n=== BookReader Started ===");
+    
     pinMode(2, OUTPUT);
     digitalWrite(2, HIGH);
-
+    
+    lv_init();
+    
+    tft.init();
+    tft.setRotation(0);
+    
     touch.begin();
-
+    
+    spiffsAvailable = initSPIFFS();
+    
     lv_disp_draw_buf_init(&draw_buf, buf, NULL, screenWidth * screenHeight / 10);
-
+    
     static lv_disp_drv_t disp_drv;
     lv_disp_drv_init(&disp_drv);
     disp_drv.hor_res = screenWidth;
@@ -101,33 +428,21 @@ void setup()
     disp_drv.flush_cb = my_disp_flush;
     disp_drv.draw_buf = &draw_buf;
     lv_disp_drv_register(&disp_drv);
-
+    
     static lv_indev_drv_t indev_drv;
     lv_indev_drv_init(&indev_drv);
     indev_drv.type = LV_INDEV_TYPE_POINTER;
     indev_drv.read_cb = my_touchpad_read;
     lv_indev_drv_register(&indev_drv);
-
-    Serial.println("Hardware init done");
-
-    lv_obj_t *label_title = lv_label_create(lv_scr_act());
-    lv_label_set_text(label_title, "BookReader Test");
-    lv_obj_align(label_title, LV_ALIGN_TOP_MID, 0, 20);
-
-    label_status = lv_label_create(lv_scr_act());
-    lv_label_set_text(label_status, "Clicks: 0");
-    lv_obj_align(label_status, LV_ALIGN_CENTER, 0, 0);
-
-    btn_test = lv_btn_create(lv_scr_act());
-    lv_obj_set_size(btn_test, 120, 50);
-    lv_obj_align(btn_test, LV_ALIGN_BOTTOM_MID, 0, -30);
-    lv_obj_add_event_cb(btn_test, btn_event_cb, LV_EVENT_ALL, NULL);
-
-    lv_obj_t *label_btn = lv_label_create(btn_test);
-    lv_label_set_text(label_btn, "Click Me!");
-    lv_obj_center(label_btn);
-
-    Serial.println("UI created");
+    
+    lv_theme_set_parent(lv_theme_default_get(), NULL);
+    
+    createWelcomeScreen();
+    createMainScreen();
+    createReaderScreen();
+    
+    lv_scr_load(welcome_screen);
+    
     Serial.println("Setup complete!");
 }
 
